@@ -10,6 +10,7 @@ import tempfile
 from typing import Any
 
 from ortho_layer_breaker.api import ExpBreakerRuntime
+from ortho_layer_breaker.circuit_rollback_switch.contracts import CircuitRecoveryCommand
 from ortho_layer_breaker.core.exp_state_db import (
     ScheduleOverlapConflictError,
     StaleVersionConflictError,
@@ -251,6 +252,12 @@ def build_parser() -> argparse.ArgumentParser:
     srm.add_argument("--min-samples", type=int, default=200)
     srm.add_argument("--no-trip", action="store_true")
 
+    recover = sub.add_parser("recover-rollback", help="Arbitrate and repair a partially completed fallback rollback")
+    recover.add_argument("--layer-id", required=True)
+    recover.add_argument("--recovery-id", default=None)
+    recover.add_argument("--now-ts", type=int, default=0)
+    recover.add_argument("--reason", default="partial_rollback_recovery")
+
     verdicts = sub.add_parser("verdicts", help="Inspect persisted routing verdicts and trip audits")
     verdicts.add_argument("--layer-id", default=None)
     verdicts.add_argument("--limit", type=int, default=50)
@@ -307,6 +314,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "verdicts":
         snapshot = runtime.ledger.build_snapshot(layer_id=args.layer_id, limit=args.limit)
         print(json.dumps(snapshot.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "recover-rollback":
+        recovery_id = args.recovery_id or f"recover:{args.layer_id}"
+        outcome = runtime.breaker.recover_partial_rollback(
+            CircuitRecoveryCommand(
+                layer_id=args.layer_id,
+                recovery_id=recovery_id,
+                now_ts=args.now_ts,
+                reason=args.reason,
+            )
+        )
+        print(json.dumps(outcome.to_dict(), ensure_ascii=False, indent=2))
         return 0
 
     parser.print_help(sys.stderr)

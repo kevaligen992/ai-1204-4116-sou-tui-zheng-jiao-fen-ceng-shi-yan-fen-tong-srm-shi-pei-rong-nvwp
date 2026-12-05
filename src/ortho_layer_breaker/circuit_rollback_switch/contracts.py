@@ -92,3 +92,53 @@ class CircuitResetCommand:
     now_ts: int = 0
     force: bool = False
     reason: str = "manual_verified_recovery"
+
+
+@dataclass(frozen=True)
+class CircuitRecoveryCommand:
+    """Command to arbitrate and repair a partially completed circuit fallback rollback."""
+
+    layer_id: str
+    recovery_id: str
+    now_ts: int = 0
+    reason: str = "partial_rollback_recovery"
+
+    def validate(self) -> None:
+        if not self.layer_id or not self.layer_id.strip():
+            raise InvalidTrafficPayloadError("layer_id must be a non-empty string")
+        if not self.recovery_id or not self.recovery_id.strip():
+            raise InvalidTrafficPayloadError("recovery_id must be a non-empty string")
+
+
+@dataclass(frozen=True)
+class CircuitRecoveryOutcome:
+    """Recovery result ruling for a partially completed circuit fallback rollback."""
+
+    layer_id: str
+    recovery_id: str
+    action: str
+    divergence: str
+    traffic_destination: str
+    config_switched: bool
+    breaker_tripped: bool
+    receipt_matched: bool
+    state_snapshot: CircuitStateSnapshot
+    active_version: int | None
+    active_config_hash: str | None
+    trip_id: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "layer_id": self.layer_id,
+            "recovery_id": self.recovery_id,
+            "action": self.action,
+            "divergence": self.divergence,
+            "traffic_destination": self.traffic_destination,
+            "config_switched": self.config_switched,
+            "breaker_tripped": self.breaker_tripped,
+            "receipt_matched": self.receipt_matched,
+            "active_version": self.active_version,
+            "active_config_hash": self.active_config_hash,
+            "trip_id": self.trip_id,
+            "state_snapshot": self.state_snapshot.to_dict(),
+        }

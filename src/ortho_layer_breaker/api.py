@@ -12,7 +12,10 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from ortho_layer_breaker.audience_targeting.service import AudienceTargetingService
-from ortho_layer_breaker.circuit_rollback_switch.contracts import CircuitBreakerPolicy
+from ortho_layer_breaker.circuit_rollback_switch.contracts import (
+    CircuitBreakerPolicy,
+    CircuitRecoveryCommand,
+)
 from ortho_layer_breaker.circuit_rollback_switch.service import CircuitRollbackSwitchService
 from ortho_layer_breaker.core.exp_state_db import (
     CircuitBreakerStateError,
@@ -38,6 +41,7 @@ API_ROUTES_CATALOG = [
     {"method": "POST", "path": "/api/layers/publish", "description": "Publish versioned orthogonal layer config"},
     {"method": "POST", "path": "/api/route", "description": "Route online request across orthogonal layers"},
     {"method": "POST", "path": "/api/srm/evaluate", "description": "Evaluate SRM and optionally trip fallback switch"},
+    {"method": "POST", "path": "/api/circuit/recover", "description": "Arbitrate and repair a partially completed fallback rollback"},
     {"method": "GET", "path": "/api/verdicts", "description": "Query routing verdicts and hash-chained trip audits"},
 ]
 
@@ -202,6 +206,21 @@ def dispatch_exp_api(
                 "circuit_outcome": None,
                 "join_diagnostics": join_diag,
             }
+
+        if verb == "POST" and path == "/api/circuit/recover":
+            payload = _decode_json_body(body_bytes)
+            if "layer_id" not in payload:
+                raise InvalidTrafficPayloadError("circuit recover payload requires layer_id")
+            layer_id = str(payload["layer_id"])
+            outcome = runtime.breaker.recover_partial_rollback(
+                CircuitRecoveryCommand(
+                    layer_id=layer_id,
+                    recovery_id=str(payload.get("recovery_id") or f"recover:{layer_id}"),
+                    now_ts=int(payload.get("now_ts", 0)),
+                    reason=str(payload.get("reason", "partial_rollback_recovery")),
+                )
+            )
+            return int(HTTPStatus.OK), {"circuit_recovery": outcome.to_dict()}
 
         if verb == "GET" and path == "/api/verdicts":
             layer_id = query.get("layer_id", [None])[0]

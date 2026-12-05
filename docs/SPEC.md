@@ -46,6 +46,10 @@ srm_chisq_monitor (M5) ────────────► exposure_window_j
   2. 更新 `circuit_states` 表状态为 `TRIPPED_FALLBACK` 并写入冷却截止时间戳 `cooldown_until`；
   3. 调用 `ExpVerdictLedgerService.record_circuit_transition` 追加哈希链记录（`prev_digest -> entry_digest`）。
 - 后续流量经过 `OrthoHashBucketerService` 时，检测到 `config_hash` 变化即刻清空旧缓存并回切至 `fallback_arm_id`，同时把 `circuit_state="TRIPPED_FALLBACK"` 写入分流决策账本。
+- 若熔断回切在上述步骤间崩溃造成部分完成（配置已切兜底但熔断状态/回执未落盘，或旧配置仍在生效但回执已写入），`CircuitRollbackSwitchService.recover_partial_rollback` 依据现有版本、流量去向与回执对账结果裁定：
+  - 配置已切兜底（兜底流量已进入下游）：**继续补齐**缺失的熔断状态与回执，回执复用原 saga 的确定性 `trip_id`，不新增版本，避免整笔撤回把兜底流量带回污染面；
+  - 旧配置仍在生效且回执对不上：**补偿撤回**，追加确定性 `withdraw:<trip_id>` 的 `TRIP_WITHDRAWN` 冲正记录并复位熔断状态，避免带病实验臂在账面已熔断的情况下继续分流；
+  - 同一恢复请求重试不得新增版本或回执；存在两个 `ACTIVE` 版本时拒绝仲裁并抛出 `CircuitBreakerStateError`。
 
 ## 3. HTTP API 路由契约
 
@@ -56,6 +60,7 @@ srm_chisq_monitor (M5) ────────────► exposure_window_j
 | `POST` | `/api/layers/publish` | 发布新实验层配置（校验版本锁、时间窗重叠与定向纯净度） | `201` / `400` / `409` |
 | `POST` | `/api/route` | 执行多正交层分流并写入分流决策账本 | `200` / `400` |
 | `POST` | `/api/srm/evaluate` | 执行 SRM 卡方检验（支持直接计数或原始曝光点击关联）并可选自动熔断 | `200` / `400` / `404` |
+| `POST` | `/api/circuit/recover` | 对账并修复部分完成的熔断回切（补齐或补偿撤回，幂等） | `200` / `400` / `404` / `409` |
 | `GET` | `/api/verdicts` | 查询分流决策单、熔断切换审计链及各层健康汇总 | `200` |
 
 ## 4. SQLite WAL 表结构

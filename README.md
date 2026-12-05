@@ -24,7 +24,7 @@
 - `src/ortho_layer_breaker/srm_chisq_monitor/`：卡方拟合优度 SRM 检测与零曝光安全兜底
 - `src/ortho_layer_breaker/circuit_rollback_switch/`：SRM 熔断状态机与实验层自动回切执行器
 - `src/ortho_layer_breaker/exp_verdict_ledger/`：分流决策单与哈希链熔断审计账本
-- `src/ortho_layer_breaker/cli.py`：命令行工具（`demo` / `degraded` / `publish-layer` / `route` / `check-srm` / `verdicts`）
+- `src/ortho_layer_breaker/cli.py`：命令行工具（`demo` / `degraded` / `publish-layer` / `route` / `check-srm` / `recover-rollback` / `verdicts`）
 - `src/ortho_layer_breaker/api.py`：基于 `ThreadingHTTPServer` 的纯标准库 JSON HTTP API
 - `configs/ortho_layers.json`：默认三层正交实验引导配置（召回层 / 精排层 / 重排层）
 - `sample_data/`：正常流量、SRM 失配回切与降级异常夹具

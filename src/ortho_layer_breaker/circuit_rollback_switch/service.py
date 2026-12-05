@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import time
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ortho_layer_breaker.exp_verdict_ledger.contracts import CircuitAuditEntry
+    from ortho_layer_breaker.layer_config_registry.contracts import LayerConfigVersion
 
 from ortho_layer_breaker.circuit_rollback_switch.breaker_state_machine import (
     STATE_CLOSED,
@@ -11,11 +16,21 @@ from ortho_layer_breaker.circuit_rollback_switch.breaker_state_machine import (
 )
 from ortho_layer_breaker.circuit_rollback_switch.contracts import (
     CircuitBreakerPolicy,
+    CircuitRecoveryCommand,
+    CircuitRecoveryOutcome,
     CircuitResetCommand,
     CircuitStateSnapshot,
     CircuitTripOutcome,
 )
-from ortho_layer_breaker.core.exp_state_db import ExpStateDatabase
+from ortho_layer_breaker.circuit_rollback_switch.rollback_recovery_arbiter import (
+    RecoveryRuling,
+    RollbackDivergenceProbe,
+    rule_partial_rollback,
+)
+from ortho_layer_breaker.core.exp_state_db import (
+    CircuitBreakerStateError,
+    ExpStateDatabase,
+)
 from ortho_layer_breaker.exp_verdict_ledger.service import ExpVerdictLedgerService
 from ortho_layer_breaker.layer_config_registry.contracts import RollbackLayerCommand
 from ortho_layer_breaker.layer_config_registry.service import LayerConfigRegistryService
@@ -216,3 +231,153 @@ class CircuitRollbackSwitchService:
             trip_id=trip_id,
             action="RESET_TO_ACTIVE",
         )
+
+    def recover_partial_rollback(self, cmd: CircuitRecoveryCommand) -> CircuitRecoveryOutcome:
+        """Arbitrate a partially completed fallback rollback and repair it idempotently.
+
+        Rules continue-complete (补齐) vs compensate-withdraw (补偿撤回) from the active
+        registry version, the actual traffic destination, and whether the latest
+        TRIP_FALLBACK receipt reconciles with version history. Recovery never creates a
+        new config version and never duplicates a receipt: completed receipts reuse the
+        deterministic trip_id of the interrupted saga and withdrawals use a deterministic
+        ``withdraw:<trip_id>`` key, so retrying the same recovery request is a no-op.
+        """
+        cmd.validate()
+        ts = cmd.now_ts if cmd.now_ts > 0 else int(time.time())
+
+        active = self._registry.require_active_layer(cmd.layer_id)
+        history = self._registry.get_version_history(cmd.layer_id)
+        live_versions = [v.version for v in history if v.status == "ACTIVE"]
+        if len(live_versions) > 1:
+            raise CircuitBreakerStateError(
+                f"layer '{cmd.layer_id}' has {len(live_versions)} ACTIVE versions; "
+                "refusing recovery arbitration while two versions can split traffic",
+                {"layer_id": cmd.layer_id, "active_versions": sorted(live_versions)},
+            )
+
+        snapshot = self._machine.get_state(cmd.layer_id)
+        audits = self._ledger.query_circuit_audits(layer_id=cmd.layer_id, limit=5000)
+        withdrawn_ids = {
+            a.trip_id[len("withdraw:"):]
+            for a in audits
+            if a.action == "TRIP_WITHDRAWN" and a.trip_id.startswith("withdraw:")
+        }
+        effective_receipts = [
+            a for a in audits if a.action == "TRIP_FALLBACK" and a.trip_id not in withdrawn_ids
+        ]
+        latest_receipt = effective_receipts[-1] if effective_receipts else None
+        tripped_versions = {v.version for v in history if v.circuit_tripped}
+        receipt_matched = (
+            latest_receipt is not None and latest_receipt.new_version in tripped_versions
+        )
+        probe = RollbackDivergenceProbe(
+            layer_id=cmd.layer_id,
+            config_switched=active.circuit_tripped,
+            breaker_tripped=snapshot.state == STATE_TRIPPED_FALLBACK,
+            receipt_pending=latest_receipt is not None,
+            receipt_matched=receipt_matched,
+            receipt_covers_active=any(
+                r.new_version == active.version for r in effective_receipts
+            ),
+        )
+        ruling = rule_partial_rollback(probe)
+        trip_id = self._execute_recovery_ruling(
+            cmd=cmd,
+            ruling=ruling,
+            active=active,
+            history=history,
+            snapshot=snapshot,
+            latest_receipt=latest_receipt,
+            ts=ts,
+        )
+        final_state = self._machine.get_state(cmd.layer_id)
+        return CircuitRecoveryOutcome(
+            layer_id=cmd.layer_id,
+            recovery_id=cmd.recovery_id,
+            action=ruling.action,
+            divergence=ruling.divergence,
+            traffic_destination=(
+                f"fallback_arm:{active.fallback_arm_id}"
+                if active.circuit_tripped
+                else "experiment_arms"
+            ),
+            config_switched=active.circuit_tripped,
+            breaker_tripped=probe.breaker_tripped,
+            receipt_matched=receipt_matched,
+            state_snapshot=final_state,
+            active_version=active.version,
+            active_config_hash=active.config_hash,
+            trip_id=trip_id,
+        )
+
+    def _execute_recovery_ruling(
+        self,
+        cmd: CircuitRecoveryCommand,
+        ruling: RecoveryRuling,
+        active: LayerConfigVersion,
+        history: list[LayerConfigVersion],
+        snapshot: CircuitStateSnapshot,
+        latest_receipt: CircuitAuditEntry | None,
+        ts: int,
+    ) -> str | None:
+        """Apply the arbiter ruling, writing only the missing saga pieces."""
+        trip_id: str | None = None
+        if ruling.complete_breaker_state:
+            self._machine.mark_tripped(
+                layer_id=cmd.layer_id,
+                fallback_arm_id=active.fallback_arm_id,
+                reason=snapshot.trip_reason or cmd.reason,
+                chi2_stat=snapshot.last_chi2,
+                p_value=snapshot.last_p_value,
+                cooldown_seconds=self._policy.cooldown_seconds,
+                now_ts=ts,
+            )
+        if ruling.complete_receipt:
+            source_version = active.rollback_source_version
+            if source_version is None:
+                source_version = max(
+                    (v.version for v in history if v.version < active.version),
+                    default=0,
+                )
+            trip_id = (
+                f"trip:{cmd.layer_id}:v{source_version}->v{active.version}:{active.created_ts}"
+            )
+            self._ledger.record_circuit_transition(
+                trip_id=trip_id,
+                layer_id=cmd.layer_id,
+                action="TRIP_FALLBACK",
+                prev_version=source_version,
+                new_version=active.version,
+                fallback_arm_id=active.fallback_arm_id,
+                chi2_stat=snapshot.last_chi2,
+                p_value=snapshot.last_p_value,
+                trigger_reason=(
+                    f"recovery_complete:{cmd.recovery_id}: {snapshot.trip_reason or cmd.reason}"
+                ),
+                created_ts=active.created_ts or ts,
+            )
+        if ruling.withdraw_orphan_receipt and latest_receipt is not None:
+            trip_id = f"withdraw:{latest_receipt.trip_id}"
+            self._ledger.record_circuit_transition(
+                trip_id=trip_id,
+                layer_id=cmd.layer_id,
+                action="TRIP_WITHDRAWN",
+                prev_version=latest_receipt.new_version,
+                new_version=latest_receipt.prev_version,
+                fallback_arm_id=latest_receipt.fallback_arm_id,
+                chi2_stat=latest_receipt.chi2_stat,
+                p_value=latest_receipt.p_value,
+                trigger_reason=(
+                    f"recovery_withdraw:{cmd.recovery_id}: orphan receipt "
+                    f"{latest_receipt.trip_id} never switched config"
+                ),
+                created_ts=ts,
+            )
+        if ruling.reset_breaker_state:
+            self._machine.mark_recovered(
+                layer_id=cmd.layer_id,
+                now_ts=ts,
+                force=True,
+                target_state=STATE_CLOSED,
+            )
+        return trip_id

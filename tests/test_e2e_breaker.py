@@ -37,6 +37,7 @@ class TestE2EOrthoLayerBreaker(unittest.TestCase):
         self.assertIn("/api/layers/publish", paths)
         self.assertIn("/api/route", paths)
         self.assertIn("/api/srm/evaluate", paths)
+        self.assertIn("/api/circuit/recover", paths)
         self.assertIn("/api/verdicts", paths)
 
     def test_api_end_to_end_srm_trip_propagates_to_bucketer_and_ledger(self) -> None:
@@ -141,6 +142,84 @@ class TestE2EOrthoLayerBreaker(unittest.TestCase):
         self.assertTrue(verdicts_body["ledger"]["chain_verified"])
         self.assertEqual(verdicts_body["ledger"]["circuit_audit_count"], 1)
 
+    def test_api_circuit_recover_repairs_partial_rollback_and_stays_idempotent(self) -> None:
+        # Simulate a crash mid-saga: registry switched to fallback, breaker state and receipt missing
+        from ortho_layer_breaker.layer_config_registry.contracts import RollbackLayerCommand
+
+        _, fallback_cfg = self.runtime.registry.apply_circuit_fallback(
+            RollbackLayerCommand(
+                layer_id="rank_layer",
+                reason="SRM_DETECTED: simulated crash mid saga",
+                tripped_ts=1740000600,
+            )
+        )
+        self.assertTrue(fallback_cfg.circuit_tripped)
+
+        status, body = dispatch_exp_api(
+            self.runtime,
+            "POST",
+            "/api/circuit/recover",
+            json.dumps(
+                {
+                    "layer_id": "rank_layer",
+                    "recovery_id": "e2e-rec-1",
+                    "now_ts": 1740000610,
+                }
+            ).encode("utf-8"),
+        )
+        self.assertEqual(status, 200)
+        recovery = body["circuit_recovery"]
+        self.assertEqual(recovery["action"], "RECOVERED_COMPLETE_TRIP")
+        self.assertEqual(recovery["divergence"], "CONFIG_TRIPPED_STATE_AND_RECEIPT_MISSING")
+        self.assertEqual(recovery["traffic_destination"], "fallback_arm:control_gbdt_v4")
+        self.assertEqual(recovery["state_snapshot"]["state"], "TRIPPED_FALLBACK")
+
+        # Traffic now consistently serves the fallback arm with the tripped circuit state recorded
+        route_status, route_body = dispatch_exp_api(
+            self.runtime,
+            "POST",
+            "/api/route",
+            json.dumps(
+                {
+                    "request_id": "e2e_post_recovery",
+                    "unit_id": "e2e_user_7",
+                    "request_ts": 1740000620,
+                    "platform": "ios",
+                    "region": "cn-east",
+                    "scene": "search_main",
+                    "app_version": "7.5.0",
+                    "layer_ids": ["rank_layer"],
+                }
+            ).encode("utf-8"),
+        )
+        self.assertEqual(route_status, 200)
+        post_assign = route_body["decision"]["assignments"][0]
+        self.assertEqual(post_assign["assigned_arm"], "control_gbdt_v4")
+        self.assertEqual(post_assign["circuit_state"], "TRIPPED_FALLBACK")
+
+        # Retrying the same recovery request adds neither a version nor a receipt
+        retry_status, retry_body = dispatch_exp_api(
+            self.runtime,
+            "POST",
+            "/api/circuit/recover",
+            json.dumps(
+                {
+                    "layer_id": "rank_layer",
+                    "recovery_id": "e2e-rec-1",
+                    "now_ts": 1740000630,
+                }
+            ).encode("utf-8"),
+        )
+        self.assertEqual(retry_status, 200)
+        self.assertEqual(retry_body["circuit_recovery"]["action"], "ALREADY_CONSISTENT")
+
+        v_status, verdicts_body = dispatch_exp_api(self.runtime, "GET", "/api/verdicts?layer_id=rank_layer")
+        self.assertEqual(v_status, 200)
+        self.assertTrue(verdicts_body["ledger"]["chain_verified"])
+        self.assertEqual(verdicts_body["ledger"]["circuit_audit_count"], 1)
+        history = self.runtime.registry.get_version_history("rank_layer")
+        self.assertEqual(len(history), 2)
+
     def test_api_publish_conflict_returns_409(self) -> None:
         stale_payload = {
             "layer_id": "recall_layer",
@@ -173,6 +252,35 @@ class TestE2EOrthoLayerBreaker(unittest.TestCase):
         self.assertEqual(report["imbalance_rollback"]["post_trip_assigned_arm"], "control_gbdt_v4")
         self.assertGreaterEqual(report["imbalance_rollback"]["cache_invalidations"], 1)
         self.assertTrue(report["audit_chain_verified"])
+
+    def test_cli_recover_rollback_entry_reports_no_pending_on_clean_layer(self) -> None:
+        import contextlib
+        import io
+
+        from ortho_layer_breaker.cli import main as cli_main
+
+        db_path = Path(self._tmp.name) / "cli_recover.sqlite3"
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            rc = cli_main(
+                [
+                    "--db",
+                    str(db_path),
+                    "--config",
+                    str(CONFIG_PATH),
+                    "recover-rollback",
+                    "--layer-id",
+                    "rank_layer",
+                    "--recovery-id",
+                    "cli-rec-1",
+                    "--now-ts",
+                    "1740000600",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(payload["action"], "NO_PENDING_ROLLBACK")
+        self.assertEqual(payload["traffic_destination"], "experiment_arms")
 
     def test_cli_degraded_scenario_exercises_all_defensive_guards(self) -> None:
         report = run_degraded_scenario()
